@@ -19,6 +19,21 @@ Each release on GitHub attaches prebuilt binaries for **Windows x64** (`saydo.ex
 
 ## Unreleased
 
+## [0.15.1] - 2026-12-26
+
+### Added
+
+- **Inbound & outbound DNS rebinding defense** (`crates/saydo-gemini/src/catalog.rs`, `crates/saydo-ui/src/proxy.rs`, `crates/saydo-tools/src/webhook_tool.rs`, `crates/saydo-tools/src/mcp_tool.rs`): added connect-time `SafeDnsResolver` (`reqwest::dns::Resolve`) and shared `classify_ip`/`classify_host` validation across `saydo proxy`, `ProviderCatalog`, `post_webhook`, and Streamable HTTP MCP sessions, blocking link-local/metadata/unspecified IPs (including IPv4-mapped IPv6) and public-domain rebinds to loopback/RFC1918 targets while preserving explicit local upstreams. Enforced fail-closed loopback `Host`/`Origin` middleware across all proxy routes (`/health`, `/events`, `/v1/*`, `/v1beta/*`) with simulated inbound and outbound DNS-rebinding tests.
+- **Graph-scoped GateGuard `batch-deny` & `saydo mcp setup --shell`** (`crates/saydo-sentinel/src/execution_gate.rs`, `crates/saydo-orchestrator`, `crates/saydo-tools/src/mcp_server.rs`, `crates/saydo-cli/src/main.rs`): extended `batch-deny` to direct 1-hop caller/callee neighbors from `trace_path` outputs (JSON and indented plain-text) and added `--shell posix|powershell|cmd` quoting for MCP setup snippets.
+- **Lean context profile & project stack detection** (`crates/saydo-gemini/src/prefix.rs`, `crates/saydo-ui/src/state.rs`, `crates/saydo-ui/src/server.rs`): added `lean@1` context profile with deferred skill routing and automatic project stack detection.
+- **Learning pipeline v2** (`crates/saydo-tools/src/learning_pipeline.rs`): added HMAC provenance verification, failure extraction, and replay evaluation.
+
+### Fixed
+
+- **UI Canvas CSS escape sanitizer & selector anchors** (`crates/saydo-ui/src/roam.rs`): added `data-saydo-id` anchors (stripped on `.edited.html` export) and hardened `decodeCssEscapes` against escaped quotes outside CSS strings.
+- **Interactive `cmd.exe` quoting** (`crates/saydo-tools/src/mcp_server.rs`): stopped doubling `%` in `--shell cmd` snippets and guided users with `%VAR%` paths to `--shell powershell`.
+- **CodeQL & template import bounds** (`crates/saydo-ui/src/library.rs`, `crates/saydo-ui/src/server.rs`): bounded template imports, removed secondary deserialization, and split doctor/skills/library routes.
+
 ## [0.15.0] - 2026-12-26
 
 ### Added
