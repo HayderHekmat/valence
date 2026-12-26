@@ -495,8 +495,12 @@ mod tests {
             ("rust-testing".to_owned(), "Cargo test guide".to_owned()),
         ];
 
-        let (full_frame, full_report) =
-            PrefixFrame::new_with_profile("Rules.", skills.clone(), Vec::new(), ContextProfile::Full);
+        let (full_frame, full_report) = PrefixFrame::new_with_profile(
+            "Rules.",
+            skills.clone(),
+            Vec::new(),
+            ContextProfile::Full,
+        );
         assert_eq!(full_frame.skills_digest.len(), 5);
         assert!(full_report.deferred_skills.is_empty());
         assert_eq!(full_report.budget_tokens, None);
@@ -504,7 +508,11 @@ mod tests {
         let (lean_frame, lean_report) =
             PrefixFrame::new_with_profile("Rules.", skills, Vec::new(), ContextProfile::Lean);
         assert_eq!(lean_frame.skills_digest.len(), LEAN_MAX_EAGER_SKILLS);
-        assert!(lean_report.eager_skills.contains(&"gemini-4-cache".to_owned()));
+        assert!(
+            lean_report
+                .eager_skills
+                .contains(&"gemini-4-cache".to_owned())
+        );
         assert_eq!(lean_report.deferred_skills, vec!["gamma", "rust-testing"]);
         assert_eq!(lean_report.budget_tokens, Some(LEAN_TOKEN_BUDGET));
         assert!(!lean_report.budget_exceeded);
@@ -521,7 +529,11 @@ mod tests {
         ];
         // Already-eager `alpha` is not routed; deferred `rust-testing` matches `Cargo`.
         assert_eq!(
-            route_deferred_skills("Run Cargo checks for alpha", &rules, &lean_report.deferred_skills),
+            route_deferred_skills(
+                "Run Cargo checks for alpha",
+                &rules,
+                &lean_report.deferred_skills
+            ),
             vec!["rust-testing"]
         );
 
@@ -553,7 +565,11 @@ mod tests {
         assert_eq!(pin_report.deferred_skills, vec!["beta"]);
         assert!(!pin_report.budget_exceeded);
         assert_eq!(
-            pin_frame.skills_digest.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
+            pin_frame
+                .skills_digest
+                .iter()
+                .map(|(n, _)| n.as_str())
+                .collect::<Vec<_>>(),
             vec!["alpha", PINNED_LEAN_SKILL]
         );
     }

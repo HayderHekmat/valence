@@ -304,7 +304,7 @@ impl ExecutionGate {
             };
         }
 
-        // Graph-scoped batch-deny (A8): when Code Graph is active, extend batch-deny to direct
+        // Graph-scoped batch-deny: when Code Graph is active, extend batch-deny to direct
         // (1-hop) caller/callee neighbors without adding the neighbor to `batch_denied_paths`.
         if self.config.batch_deny
             && self.config.code_graph_active
@@ -397,6 +397,18 @@ impl ExecutionGate {
     /// investigations and marks successfully edited paths as checked.
     /// Per GateGuard rules, failed calls (`!ok`) and plain `Read` calls never count as investigation.
     pub fn record_completed_call(&mut self, tool_name: &str, arguments: &Value, ok: bool) {
+        self.record_completed_call_with_output(tool_name, arguments, ok, "");
+    }
+
+    /// Records a completed tool call along with its output so `trace_path` calls populate
+    /// direct caller/callee neighbor edges for graph-scoped `batch-deny`.
+    pub fn record_completed_call_with_output(
+        &mut self,
+        tool_name: &str,
+        arguments: &Value,
+        ok: bool,
+        output: &str,
+    ) {
         if !ok {
             return;
         }
@@ -484,6 +496,9 @@ impl ExecutionGate {
                     }
                 }
             }
+            if !output.trim().is_empty() && inner_tool.contains("trace_path") {
+                self.record_trace_path_neighbors(arguments, output);
+            }
             return;
         }
 
@@ -494,30 +509,6 @@ impl ExecutionGate {
         {
             self.investigated_scopes.insert(".".to_owned());
             self.investigated_queries.push(cmd.to_ascii_lowercase());
-        }
-    }
-
-    /// Records a completed tool call along with its output so `trace_path` calls populate
-    /// direct caller/callee neighbor edges for graph-scoped `batch-deny`.
-    pub fn record_completed_call_with_output(
-        &mut self,
-        tool_name: &str,
-        arguments: &Value,
-        ok: bool,
-        output: &str,
-    ) {
-        self.record_completed_call(tool_name, arguments, ok);
-        if !ok || output.trim().is_empty() {
-            return;
-        }
-        let lower = tool_name.trim().to_ascii_lowercase();
-        let inner = arguments
-            .get("tool")
-            .and_then(Value::as_str)
-            .unwrap_or(&lower)
-            .to_ascii_lowercase();
-        if (lower == "mcp" || lower.contains("trace_path")) && inner.contains("trace_path") {
-            self.record_trace_path_neighbors(arguments, output);
         }
     }
 
@@ -549,17 +540,11 @@ impl ExecutionGate {
                 });
 
             if let Some(anchor) = root_anchor {
-                const ALL_KEYS: &[&str] = &[
-                    "callers",
-                    "callees",
-                    "inbound",
-                    "outbound",
-                    "neighbors",
-                    "results",
-                    "nodes",
-                ];
-                let keys = if saw_edges { &ALL_KEYS[..5] } else { ALL_KEYS };
-                for key in keys {
+                const DIRECT_NEIGHBOR_KEYS: &[&str] =
+                    &["callers", "callees", "inbound", "outbound", "neighbors"];
+                const FALLBACK_LIST_KEYS: &[&str] = &["results", "nodes"];
+                let fallback: &[&str] = if saw_edges { &[] } else { FALLBACK_LIST_KEYS };
+                for key in DIRECT_NEIGHBOR_KEYS.iter().chain(fallback) {
                     if let Some(arr) = val.get(*key).and_then(Value::as_array) {
                         for item in arr {
                             // Only link direct (depth 1) neighbors when depth metadata is present.
@@ -578,24 +563,43 @@ impl ExecutionGate {
             return;
         }
 
-        // Plain-text fallback: collect distinct source-file paths in order.
-        let mut files: Vec<String> = Vec::new();
-        for tok in output.split(|c: char| {
-            c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')' | '[' | ']' | '"' | '\'' | '`')
-        }) {
-            let cleaned = strip_line_suffix(tok.trim_end_matches(':'));
-            if looks_like_source_path(cleaned) && !files.iter().any(|f| f == cleaned) {
-                files.push(cleaned.to_owned());
-            }
-        }
+        // Plain-text fallback: preserve 1-hop parent/child edges via indentation and inline chains.
+        let mut stack: Vec<(Option<usize>, String)> = Vec::new();
         if let Some(anchor) = arg_anchor {
-            for f in &files {
-                self.record_graph_neighbors(&anchor, f);
+            stack.push((None, anchor));
+        }
+        for line in output.lines() {
+            let trimmed = line.trim_start();
+            if trimmed.is_empty() {
+                continue;
             }
-        } else if let Some((first, rest)) = files.split_first() {
-            for f in rest {
-                self.record_graph_neighbors(first, f);
+            let indent = line.len() - trimmed.len();
+            let mut line_files: Vec<String> = Vec::new();
+            for tok in trimmed.split(|c: char| {
+                c.is_whitespace()
+                    || matches!(c, ',' | ';' | '(' | ')' | '[' | ']' | '"' | '\'' | '`')
+            }) {
+                let cleaned = strip_line_suffix(tok.trim_end_matches(':'));
+                if looks_like_source_path(cleaned) && !line_files.iter().any(|f| f == cleaned) {
+                    line_files.push(cleaned.to_owned());
+                }
             }
+            let Some(first) = line_files.first() else {
+                continue;
+            };
+            while stack
+                .last()
+                .is_some_and(|(prev_indent, _)| prev_indent.is_some_and(|p| p >= indent))
+            {
+                stack.pop();
+            }
+            if let Some((_, parent)) = stack.last() {
+                self.record_graph_neighbors(parent, first);
+            }
+            for pair in line_files.windows(2) {
+                self.record_graph_neighbors(&pair[0], &pair[1]);
+            }
+            stack.push((Some(indent), first.clone()));
         }
     }
 
@@ -1736,5 +1740,56 @@ mod tests {
 
         // Plain-text line-range suffix (`src/range.rs:10-25`) is parsed cleanly.
         assert_eq!(strip_line_suffix("src/range.rs:10-25"), "src/range.rs");
+
+        // Multi-hop plain-text trace stays strictly 1-hop (`a <-> b`, `b <-> c`, NOT `a <-> c`).
+        let mut text_gate = ExecutionGate::new(GateConfig {
+            gate_guard: true,
+            batch_deny: true,
+            max_first_touch_denials: None,
+            code_graph_active: true,
+        });
+        text_gate.record_completed_call_with_output(
+            "mcp",
+            &json!({"tool": "trace_path", "arguments": {"function_name": "a"}}),
+            true,
+            "a at src/a.rs:10\n  called by b at src/b.rs:20\n    called by c at src/c.rs:30\n",
+        );
+        text_gate
+            .checked_paths
+            .insert(normalize_rel_path("src/b.rs"));
+        text_gate
+            .checked_paths
+            .insert(normalize_rel_path("src/c.rs"));
+        text_gate.begin_batch();
+        assert!(matches!(
+            text_gate.evaluate(
+                "fs",
+                &json!({"action": "edit", "path": "src/a.rs", "old_text": "x", "new_text": "y"}),
+                None
+            ),
+            GateVerdict::Deny {
+                rule: "gateguard_first_touch",
+                ..
+            }
+        ));
+        assert!(matches!(
+            text_gate.evaluate(
+                "fs",
+                &json!({"action": "edit", "path": "src/b.rs", "old_text": "x", "new_text": "y"}),
+                None
+            ),
+            GateVerdict::Deny {
+                rule: "gateguard_batch_deny",
+                ..
+            }
+        ));
+        assert!(matches!(
+            text_gate.evaluate(
+                "fs",
+                &json!({"action": "edit", "path": "src/c.rs", "old_text": "x", "new_text": "y"}),
+                None
+            ),
+            GateVerdict::Allow { .. }
+        ));
     }
 }

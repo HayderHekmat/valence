@@ -14,7 +14,9 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
 use saydo_core::{BudgetBreaker, BudgetLimit, EventKind, EventLedger};
-use saydo_gemini::{CircuitBreaker, DEFAULT_TTFT_LIMIT, PrefixDriftGuard};
+use saydo_gemini::{
+    CircuitBreaker, DEFAULT_TTFT_LIMIT, PrefixDriftGuard, SafeDnsResolver, validate_endpoint_host,
+};
 use saydo_sentinel::{EgressQuota, SecretVault};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -96,10 +98,19 @@ pub struct ProxyState {
 }
 
 impl ProxyState {
-    /// Builds proxy state using a redirect-disabled `reqwest::Client`.
+    /// Builds proxy state using a redirect-disabled, DNS-rebinding-hardened `reqwest::Client`.
     pub fn new(config: ProxyConfig, vault: SecretVault) -> Result<Self, reqwest::Error> {
+        Self::build(config, vault, SafeDnsResolver::system())
+    }
+
+    fn build(
+        config: ProxyConfig,
+        vault: SecretVault,
+        resolver: SafeDnsResolver,
+    ) -> Result<Self, reqwest::Error> {
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
+            .dns_resolver(Arc::new(resolver))
             .timeout(config.ttft_limit)
             .build()?;
         let breaker = Arc::new(CircuitBreaker::default());
@@ -205,6 +216,7 @@ pub fn proxy_router(state: ProxyState) -> Router {
         .route("/v1beta/models/{*rest}", post(forward_gemini_models))
         .route("/health", get(proxy_health))
         .route("/events", get(proxy_events))
+        .layer(axum::middleware::from_fn(require_local_request))
         .with_state(state)
 }
 
@@ -232,24 +244,74 @@ pub fn is_loopback_host(host: &str) -> bool {
             .is_ok_and(|ip| ip.is_loopback())
 }
 
+async fn require_local_request(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if let Err(reason) = verify_local_request(request.headers()) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": reason, "code": "local_only" })),
+        )
+            .into_response();
+    }
+    next.run(request).await
+}
+
 fn verify_local_request(headers: &HeaderMap) -> Result<(), &'static str> {
     if headers.contains_key("x-forwarded-for") || headers.contains_key("forwarded") {
         return Err("forwarded/proxied remote requests are refused; saydo proxy is local-only");
     }
-    if let Some(origin) = headers.get("origin").and_then(|v| v.to_str().ok())
-        && !host_of(origin).is_some_and(|h| is_loopback_host(&h))
-    {
-        return Err("cross-origin requests are refused; saydo proxy is local-only");
-    }
-    if let Some(host_hdr) = headers.get("host").and_then(|v| v.to_str().ok()) {
-        let host_only = if host_hdr.starts_with('[') {
-            host_hdr.split(']').next().unwrap_or(host_hdr)
-        } else {
-            host_hdr.split(':').next().unwrap_or(host_hdr)
-        };
-        if !is_loopback_host(host_only) {
-            return Err("non-loopback Host header refused; saydo proxy is local-only");
+    let mut origins = headers.get_all("origin").iter();
+    if let Some(origin) = origins.next() {
+        if origins.next().is_some() {
+            return Err("multiple Origin headers refused; saydo proxy is local-only");
         }
+        let valid = origin
+            .to_str()
+            .ok()
+            .and_then(host_of)
+            .is_some_and(|h| is_loopback_host(&h));
+        if !valid {
+            return Err("cross-origin requests are refused; saydo proxy is local-only");
+        }
+    }
+    let mut hosts = headers.get_all("host").iter();
+    let Some(host_val) = hosts.next() else {
+        return Err("missing Host header refused; saydo proxy is local-only");
+    };
+    if hosts.next().is_some() {
+        return Err("multiple Host headers refused; saydo proxy is local-only");
+    }
+    let Ok(host_hdr) = host_val.to_str() else {
+        return Err("non-UTF-8 Host header refused; saydo proxy is local-only");
+    };
+    let host_hdr = host_hdr.trim();
+    let host_only = if let Some(rest) = host_hdr.strip_prefix('[') {
+        let Some((ip, after)) = rest.split_once(']') else {
+            return Err("invalid Host header refused; saydo proxy is local-only");
+        };
+        if !after.is_empty()
+            && !after
+                .strip_prefix(':')
+                .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return Err("invalid Host header refused; saydo proxy is local-only");
+        }
+        ip
+    } else if host_hdr.matches(':').count() == 1 {
+        let Some((h, port)) = host_hdr.split_once(':') else {
+            return Err("invalid Host header refused; saydo proxy is local-only");
+        };
+        if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("invalid Host header refused; saydo proxy is local-only");
+        }
+        h
+    } else {
+        host_hdr
+    };
+    if !is_loopback_host(host_only) {
+        return Err("non-loopback Host header refused; saydo proxy is local-only");
     }
     Ok(())
 }
@@ -338,18 +400,20 @@ async fn forward_gemini_models(
 }
 
 async fn forward_to(state: &ProxyState, path: &str, headers: HeaderMap, body: Bytes) -> Response {
-    if let Err(reason) = verify_local_request(&headers) {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(serde_json::json!({ "error": reason, "code": "local_only" })),
-        )
-            .into_response();
-    }
     if let Err(err) = state.validate_pinned_host() {
         state.blocked_count.fetch_add(1, Ordering::Relaxed);
         return (
             StatusCode::FORBIDDEN,
             Json(serde_json::json!({ "error": err.to_string(), "code": "pinned_host_mismatch" })),
+        )
+            .into_response();
+    }
+    let target_host = host_of(&state.config.upstream_url).unwrap_or_default();
+    if let Err(reason) = validate_endpoint_host(&target_host) {
+        state.blocked_count.fetch_add(1, Ordering::Relaxed);
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": reason, "code": "dns_rebinding_blocked" })),
         )
             .into_response();
     }
@@ -439,7 +503,6 @@ async fn forward_to(state: &ProxyState, path: &str, headers: HeaderMap, body: By
     }
 
     // 5. Resolve `{{SECRET:<handle>}}` surrogates strictly against the actual upstream host.
-    let target_host = host_of(&state.config.upstream_url).unwrap_or_default();
     let mut resolved_auth: Vec<(HeaderName, String)> = Vec::new();
     for name in ["authorization", "x-api-key", "x-goog-api-key"] {
         if let Some(raw) = headers.get(name).and_then(|v| v.to_str().ok()) {
@@ -697,15 +760,10 @@ fn extract_total_tokens(body: &[u8]) -> Option<u64> {
 }
 
 fn host_of(url: &str) -> Option<String> {
-    let rest = url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))?;
-    let host_port = rest.split('/').next()?;
-    if host_port.starts_with('[') {
-        host_port.split(']').next().map(|h| format!("{h}]"))
-    } else {
-        host_port.split(':').next().map(str::to_owned)
-    }
+    let parsed = reqwest::Url::parse(url).ok()?;
+    matches!(parsed.scheme(), "http" | "https")
+        .then(|| parsed.host_str().map(str::to_owned))
+        .flatten()
 }
 
 /// Validated, secret-free proposal parsed from a `saydo://v1/import?...` deep link.
@@ -1227,5 +1285,254 @@ mod tests {
         assert_eq!(trav.status(), 400);
         let trav_body: serde_json::Value = trav.json().await.unwrap();
         assert_eq!(trav_body["code"], "invalid_path");
+    }
+
+    async fn send_raw_http(addr: std::net::SocketAddr, request: String) -> (u16, String) {
+        tokio::task::spawn_blocking(move || {
+            use std::io::{Read, Write};
+            let mut stream = std::net::TcpStream::connect(addr).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            stream.write_all(request.as_bytes()).unwrap();
+            let mut raw = Vec::new();
+            let _ = stream.read_to_end(&mut raw);
+            let text = String::from_utf8_lossy(&raw).into_owned();
+            let status = text
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .and_then(|code| code.parse::<u16>().ok())
+                .unwrap_or(0);
+            (status, text)
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn proxy_blocks_inbound_dns_rebinding_across_all_routes() {
+        let cfg = ProxyConfig::new("http://127.0.0.1:9", BudgetLimit::default());
+        let state = ProxyState::new(cfg, SecretVault::new()).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, proxy_router(state)).await;
+        });
+
+        let port = proxy_addr.port();
+        for (method, path) in [
+            ("GET", "/health"),
+            ("GET", "/events"),
+            ("POST", "/v1/messages"),
+        ] {
+            let body = if method == "POST" { "{}" } else { "" };
+            let len_hdr = if method == "POST" {
+                format!(
+                    "Content-Type: application/json\r\nContent-Length: {}\r\n",
+                    body.len()
+                )
+            } else {
+                String::new()
+            };
+            let cases = [
+                format!(
+                    "{method} {path} HTTP/1.1\r\nHost: attacker.example:8788\r\n{len_hdr}Connection: close\r\n\r\n{body}"
+                ),
+                format!("{method} {path} HTTP/1.1\r\n{len_hdr}Connection: close\r\n\r\n{body}"),
+                format!(
+                    "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://attacker.example\r\n{len_hdr}Connection: close\r\n\r\n{body}"
+                ),
+                format!(
+                    "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1@attacker.example\r\n{len_hdr}Connection: close\r\n\r\n{body}"
+                ),
+                format!(
+                    "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:8788evil\r\n{len_hdr}Connection: close\r\n\r\n{body}"
+                ),
+                format!(
+                    "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nHost: attacker.example:{port}\r\n{len_hdr}Connection: close\r\n\r\n{body}"
+                ),
+                format!(
+                    "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nOrigin: http://attacker.example\r\n{len_hdr}Connection: close\r\n\r\n{body}"
+                ),
+            ];
+            for req in cases {
+                let (status, resp) = send_raw_http(proxy_addr, req).await;
+                assert_eq!(status, 403, "expected 403 for {method} {path}: {resp}");
+                assert!(
+                    resp.contains("local_only"),
+                    "missing local_only for {method} {path}: {resp}"
+                );
+            }
+        }
+
+        for good_host in [format!("127.0.0.1:{port}"), format!("localhost:{port}")] {
+            let req =
+                format!("GET /health HTTP/1.1\r\nHost: {good_host}\r\nConnection: close\r\n\r\n");
+            let (status, resp) = send_raw_http(proxy_addr, req).await;
+            assert_eq!(status, 200, "expected 200 for {good_host}: {resp}");
+        }
+    }
+
+    struct FlippingDnsResolver {
+        calls: AtomicUsize,
+        first: std::net::IpAddr,
+        second: std::net::IpAddr,
+    }
+
+    impl reqwest::dns::Resolve for FlippingDnsResolver {
+        fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+            let ip = if name.as_str().eq_ignore_ascii_case("rebind.test") {
+                if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    self.first
+                } else {
+                    self.second
+                }
+            } else {
+                self.second
+            };
+            let addr = std::net::SocketAddr::new(ip, 0);
+            Box::pin(async move { Ok(Box::new(std::iter::once(addr)) as reqwest::dns::Addrs) })
+        }
+    }
+
+    #[tokio::test]
+    async fn proxy_blocks_outbound_dns_rebinding_and_allows_explicit_loopback() {
+        use std::net::IpAddr;
+
+        // Direct policy checks for mapped IPv6, link-local, unspecified, RFC1918, and local allowances.
+        for (host, ip) in [
+            ("rebind.test", "169.254.169.254"),
+            ("rebind.test", "::ffff:169.254.169.254"),
+            ("rebind.test", "fe80::1"),
+            ("rebind.test", "0.0.0.0"),
+            ("rebind.test", "::"),
+            ("rebind.test", "127.0.0.1"),
+            ("rebind.test", "::1"),
+            ("rebind.test", "::ffff:127.0.0.1"),
+            ("rebind.test", "10.0.0.5"),
+            ("rebind.test", "172.16.0.1"),
+            ("rebind.test", "192.168.1.10"),
+            ("rebind.test", "fc00::1"),
+            ("127.0.0.1", "169.254.169.254"),
+            ("localhost", "::ffff:169.254.169.254"),
+        ] {
+            assert!(
+                saydo_gemini::validate_resolved_ip(host, ip.parse::<IpAddr>().unwrap()).is_err(),
+                "expected {host} -> {ip} to be rejected"
+            );
+        }
+        for (host, ip) in [
+            ("127.0.0.1", "127.0.0.1"),
+            ("localhost", "127.0.0.1"),
+            ("localhost", "::1"),
+            ("ollama.local", "192.168.1.50"),
+            ("192.168.1.50", "192.168.1.50"),
+            ("rebind.test", "192.0.2.1"),
+        ] {
+            assert!(
+                saydo_gemini::validate_resolved_ip(host, ip.parse::<IpAddr>().unwrap()).is_ok(),
+                "expected {host} -> {ip} to be allowed"
+            );
+        }
+
+        // Local mock upstream that must NEVER be hit by a rebinding public hostname.
+        let (local_upstream, hits) = spawn_emulated_upstream(0, false).await;
+        let local_port = reqwest::Url::parse(&local_upstream)
+            .unwrap()
+            .port()
+            .unwrap();
+        let client = reqwest::Client::new();
+
+        for rebound_ip in ["169.254.169.254", "127.0.0.1", "::ffff:127.0.0.1"] {
+            let resolver = Arc::new(FlippingDnsResolver {
+                calls: AtomicUsize::new(0),
+                first: "192.0.2.1".parse().unwrap(),
+                second: rebound_ip.parse().unwrap(),
+            });
+            let mut cfg = ProxyConfig::new(
+                format!("http://rebind.test:{local_port}"),
+                BudgetLimit::default(),
+            );
+            cfg.ttft_limit = Duration::from_millis(150);
+            let state = ProxyState::build(cfg, SecretVault::new(), SafeDnsResolver::wrap(resolver))
+                .unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let proxy_addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                let _ = axum::serve(listener, proxy_router(state)).await;
+            });
+
+            let url = format!("http://{proxy_addr}/v1/messages");
+            // 1st request resolves to public TEST-NET-1 IP (unreachable / timeout).
+            let _ = client
+                .post(&url)
+                .json(&serde_json::json!({ "messages": [] }))
+                .send()
+                .await
+                .unwrap();
+            // 2nd request flips to metadata/loopback/IPv4-mapped loopback -> blocked before connect.
+            let resp = client
+                .post(&url)
+                .json(&serde_json::json!({ "messages": [] }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 502, "rebind to {rebound_ip} should fail");
+            let body: serde_json::Value = resp.json().await.unwrap();
+            assert_eq!(body["code"], "upstream_error");
+            let err_msg = body["error"].as_str().unwrap_or_default();
+            assert!(
+                err_msg.contains("DNS rebinding blocked")
+                    || err_msg.contains("link-local/unspecified")
+                    || err_msg.contains("error sending request"),
+                "unexpected error for {rebound_ip}: {err_msg}"
+            );
+        }
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "rebinding domain must never reach local mock listener"
+        );
+
+        // Direct IP-literal metadata upstreams are also blocked before connecting.
+        for bad_upstream in ["http://169.254.169.254", "http://[::ffff:169.254.169.254]"] {
+            let cfg = ProxyConfig::new(bad_upstream, BudgetLimit::default());
+            let state = ProxyState::new(cfg, SecretVault::new()).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let proxy_addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                let _ = axum::serve(listener, proxy_router(state)).await;
+            });
+            let resp = client
+                .post(format!("http://{proxy_addr}/v1/messages"))
+                .json(&serde_json::json!({ "messages": [] }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 403, "{bad_upstream} must be 403");
+            let body: serde_json::Value = resp.json().await.unwrap();
+            assert_eq!(body["code"], "dns_rebinding_blocked");
+        }
+
+        // Explicit local upstream continues to work normally with SafeDnsResolver.
+        let ok_state = ProxyState::new(
+            ProxyConfig::new(local_upstream, BudgetLimit::default()),
+            SecretVault::new(),
+        )
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, proxy_router(ok_state)).await;
+        });
+        let ok = client
+            .post(format!("http://{proxy_addr}/v1/messages"))
+            .json(&serde_json::json!({ "messages": [] }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), 200);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
 }

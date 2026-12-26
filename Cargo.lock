@@ -1861,7 +1861,7 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
 name = "saydo-cli"
-version = "0.15.0"
+version = "0.15.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1882,7 +1882,7 @@ dependencies = [
 
 [[package]]
 name = "saydo-core"
-version = "0.15.0"
+version = "0.15.1"
 dependencies = [
  "chrono",
  "serde",
@@ -1894,7 +1894,7 @@ dependencies = [
 
 [[package]]
 name = "saydo-gemini"
-version = "0.15.0"
+version = "0.15.1"
 dependencies = [
  "chrono",
  "reqwest",
@@ -1909,7 +1909,7 @@ dependencies = [
 
 [[package]]
 name = "saydo-orchestrator"
-version = "0.15.0"
+version = "0.15.1"
 dependencies = [
  "chrono",
  "saydo-core",
@@ -1926,7 +1926,7 @@ dependencies = [
 
 [[package]]
 name = "saydo-sentinel"
-version = "0.15.0"
+version = "0.15.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -1937,7 +1937,7 @@ dependencies = [
 
 [[package]]
 name = "saydo-tools"
-version = "0.15.0"
+version = "0.15.1"
 dependencies = [
  "chrono",
  "enigo",
@@ -1958,7 +1958,7 @@ dependencies = [
 
 [[package]]
 name = "saydo-ui"
-version = "0.15.0"
+version = "0.15.1"
 dependencies = [
  "axum",
  "chrono",

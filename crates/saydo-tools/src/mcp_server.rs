@@ -117,8 +117,8 @@ fn quote_shell_arg(s: &str, shell: SnippetShell) -> String {
             for ch in s.chars() {
                 match ch {
                     // cmd.exe toggles quote mode on every `"` (no backslash escape), so strip it.
+                    // Interactive cmd.exe does not treat `%%` as an escape for `%`, so leave `%` as-is.
                     '\r' | '\n' | '"' => {}
-                    '%' => out.push_str("%%"),
                     _ => out.push(ch),
                 }
             }
@@ -171,7 +171,9 @@ pub fn client_setup_snippets_for_shell(
     let cli_hint = match shell {
         SnippetShell::Posix => "Run in your terminal (POSIX shell)",
         SnippetShell::Powershell => "Run in PowerShell",
-        SnippetShell::Cmd => "Run in cmd.exe (batch-safe %% for %)",
+        SnippetShell::Cmd => {
+            "Run in cmd.exe (if a path contains %VAR%, use --shell powershell instead)"
+        }
     };
 
     vec![
@@ -706,8 +708,9 @@ mod tests {
 
         let cmd = client_setup_snippets_for_shell(exe, cell, SnippetShell::Cmd);
         assert!(cmd[0].snippet.contains(
-            r#"-- "C:\Program Files\Saydo $1\saydo.exe" mcp serve --dir "C:\Users\O'Brien\my dir `x` %%TMP%%\line2""#
+            r#"-- "C:\Program Files\Saydo $1\saydo.exe" mcp serve --dir "C:\Users\O'Brien\my dir `x` %TMP%\line2""#
         ));
+        assert!(cmd[0].instructions.contains("--shell powershell"));
         assert!(!cmd[0].snippet.contains('\n'));
         // Embedded `"` cannot break out of cmd.exe quotes to execute `&calc`.
         let injection =

@@ -33,7 +33,7 @@ The [Safety](README.md#safety) section of the README lists what Saydo promises. 
 - Plan mode or an advisor writes a file, runs a command, changes shared memory, or calls an MCP tool that is not marked read-only.
 - Computer use acts beyond the mode the user chose (for example, input in Observe or Dry run), or Stop, double `Esc` or the emergency switch fail to stop it.
 - An entry in the hash-chained activity log can be changed or removed without `ledger verify` noticing.
-- The UI answers a request from another host or another website on the default local setup, or accepts a remote request without the token.
+- The UI or loopback proxy answers a request from another host or another website on the default local setup (both validate `Host`/`Origin` fail-closed, and outbound proxy/webhook clients enforce connect-time DNS rebinding protection via `SafeDnsResolver`), or accepts a remote request without the token.
 - Content an agent reads (a file, a web page, an MCP result) makes Saydo break one of the rules above. Prompt injection that only changes what the model says, without crossing a boundary, is a model problem and not a Saydo vulnerability.
 
 ## Known limits, not vulnerabilities

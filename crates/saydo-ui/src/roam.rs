@@ -1953,7 +1953,7 @@ pub(crate) const UI_CANVAS_PLUGIN_HTML: &str = r##"<!doctype html>
     // Strip real comments outside quoted strings before decoding escapes so `"/*"` / `"\2f*"` cannot hide CSS.
     // Unescaped CSS strings terminate at \r, \n, or \f; keep escaped line continuations inside the string.
     const noComments = css.replace(
-      /"(?:\\(?:\r\n|[\s\S])|[^"\\\r\n\f])*(?:"|(?=[\r\n\f])|$)|'(?:\\(?:\r\n|[\s\S])|[^'\\\r\n\f])*(?:'|(?=[\r\n\f])|$)|\/\*[\s\S]*?\*\//g,
+      /\\(?:\r\n|[\s\S])|"(?:\\(?:\r\n|[\s\S])|[^"\\\r\n\f])*(?:"|(?=[\r\n\f])|$)|'(?:\\(?:\r\n|[\s\S])|[^'\\\r\n\f])*(?:'|(?=[\r\n\f])|$)|\/\*[\s\S]*?\*\//g,
       (m) => (m.startsWith('/*') ? '' : m)
     );
     return noComments.replace(/\\(?:\r\n|[\r\n\f]|([0-9a-fA-F]{1,6})(?:\r\n|[ \t\r\n\f])?|([\s\S]))/g, (_, hex, ch) => {
@@ -2159,6 +2159,8 @@ for (const s of [
   "content:'a\\'/*';position:fixed;--b:'*/'",
   '--a:"\n;--b:"/*\n;position:fixed;background:url(https://evil.test/x);\n--c:"*/"',
   "--a:'\n;--b:'/*\f;position:fixed;background:url(https://evil.test/x);\n--c:'*/'",
+  '--a: \\"; --b: "/*"; position: fixed; background: url(https://evil.test/x); --c: "*/"',
+  '--a:\\";position:/*x*/fixed;--b:"',
 ]) {{
   if (!blocked.test(decodeCssEscapes(s))) throw new Error("bypass: " + s);
 }}
