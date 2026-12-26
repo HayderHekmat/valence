@@ -162,13 +162,13 @@ async fn post_library_from_plugin(
     let manifest = crate::roam::load_plugin(&cell, &clean_id)?;
     let files = crate::roam::load_plugin_files(&cell, &clean_id)?;
     let opts = req.map(|Json(r)| r).unwrap_or_default();
-    save_and_list(
-        &rt,
-        &cell,
+    let raw_secrets = rt.raw_secret_values().await;
+    library::upsert_plugin_template(
+        rt.library_path(),
         library::template_from_plugin(&manifest, files, &opts),
-        None,
-    )
-    .await
+        &raw_secrets,
+    )?;
+    Ok(Json(library::list_library_views(&cell, rt.library_path())?))
 }
 
 async fn delete_library_item(

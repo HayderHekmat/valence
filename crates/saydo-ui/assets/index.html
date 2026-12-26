@@ -181,6 +181,10 @@
 					<span class="foot-label">Agent settings</span>
 					<span class="foot-meta sb-meta-accent">Configure</span>
         </button>
+				<button type="button" class="sb-card" id="open-about-btn" title="About Saydo and version details">
+					<span class="foot-label">About Saydo</span>
+					<span class="foot-meta" id="stat-version" translate="no">…</span>
+				</button>
       </div>
 
 			<p class="sb-voice-hint" id="voice-hint"></p>
@@ -690,6 +694,10 @@
           <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></svg>
           <span>Routines</span>
         </button>
+        <button type="button" class="nav-tab" role="tab" id="stabbtn-about" aria-selected="false" aria-controls="stab-about" data-stab="about" tabindex="-1">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 16v-4"/><circle cx="12" cy="8" r="0.5" fill="currentColor"/></svg>
+          <span>About</span>
+        </button>
       </div>
 
       <div class="dialog-body settings-body">
@@ -1190,6 +1198,60 @@
         </form>
         <div class="provider-list" id="rt-list"></div>
         <p class="muted-line" id="rt-empty">No routines yet. Create one to have an agent check, report or tidy up at set times.</p>
+      </section>
+
+      <section class="stab" id="stab-about" role="tabpanel" aria-labelledby="stabbtn-about">
+        <header class="stab-head">
+          <h3>About Saydo</h3>
+          <p>Safe, local-first AI agent harness written in Rust — one single binary serving both the CLI and this Web UI.</p>
+        </header>
+
+        <div class="about-hero">
+          <div class="about-brand">
+            <img class="brand-mark" src="/assets/saydo-mark.svg" alt="" width="36" height="36" />
+            <div>
+              <div class="about-title-row">
+                <strong id="about-name" translate="no">Saydo</strong>
+                <span class="about-version-pill" id="about-version-badge" translate="no">v…</span>
+              </div>
+              <p class="setting-hint" id="about-platform" translate="no"></p>
+            </div>
+          </div>
+          <button type="button" class="btn btn-secondary btn-sm" id="about-copy-version-btn">Copy version</button>
+        </div>
+
+        <div class="about-card">
+          <h4 class="group-title" id="about-scheme">Semantic Versioning (MAJOR.MINOR.PATCH)</h4>
+          <p class="setting-hint" id="about-version-summary">Major increments on breaking changes, minor adds backwards-compatible features, and patch ships bug fixes. One single binary serves both the CLI and the local Web UI at this exact version.</p>
+        </div>
+
+        <dl class="about-meta">
+          <div class="about-meta-row">
+            <dt>Version</dt>
+            <dd id="about-version" translate="no">…</dd>
+          </div>
+          <div class="about-meta-row">
+            <dt>Platform</dt>
+            <dd id="about-os-arch" translate="no">…</dd>
+          </div>
+          <div class="about-meta-row">
+            <dt>License</dt>
+            <dd id="about-license" translate="no">…</dd>
+          </div>
+          <div class="about-meta-row">
+            <dt>Server</dt>
+            <dd id="about-host" translate="no">…</dd>
+          </div>
+          <div class="about-meta-row">
+            <dt>Active folder</dt>
+            <dd id="about-cell" translate="no">…</dd>
+          </div>
+        </dl>
+
+        <div class="about-links">
+          <a class="btn btn-secondary btn-sm" id="about-repo-link" href="https://github.com/HayderHekmat/saydo" target="_blank" rel="noopener noreferrer">GitHub repository</a>
+          <a class="btn btn-secondary btn-sm" id="about-releases-link" href="https://github.com/HayderHekmat/saydo/releases" target="_blank" rel="noopener noreferrer">Release notes</a>
+        </div>
       </section>
       </div>
     </div>

@@ -43,7 +43,7 @@ pub use proxy_guard::{
     scan_outbound_payload,
 };
 pub use roam::{BoardItem, BoardState, BoardTool, PluginManifest, PluginsTool};
-pub use server::{Access, build_router, build_router_with, serve};
+pub use server::{AboutInfo, Access, about_info, build_router, build_router_with, serve};
 pub use state::{
     AgentKind, AgentProfile, AnyAdapter, AppState, CellConfig, ChatMessage, ComputerUseMode,
     DetectedStack, ExecutionBackend, ProjectStackReport, RunHistoryEntry, SecretPublicInfo,

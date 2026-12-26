@@ -255,6 +255,12 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Show Saydo version, platform, license, and how the version number works.
+    About {
+        /// Emit machine-readable JSON instead of human-readable text.
+        #[arg(long)]
+        json: bool,
+    },
     /// Expose Sentinel-gated Saydo tools to external agents over stdio MCP, or print client setup snippets.
     Mcp {
         #[command(subcommand)]
@@ -613,6 +619,7 @@ async fn main() -> Result<()> {
             harness_audit,
             json,
         }) => cmd_doctor(&dir, privacy, harness_audit, json).await,
+        Some(Commands::About { json }) => cmd_about(json),
         Some(Commands::Mcp { action }) => match action {
             McpAction::Serve {
                 dir,
@@ -628,6 +635,31 @@ async fn main() -> Result<()> {
             cmd_privsep_tools(&dir, &session_id).await
         }
     }
+}
+
+fn format_about_text(info: &saydo_ui::AboutInfo) -> String {
+    format!(
+        "{name} v{version}\nPlatform: {os}/{arch}\nLicense: {license}\nRepository: {repo}\nReleases: {releases}\n\nVersioning ({scheme}):\n{summary}\n",
+        name = info.name,
+        version = info.version,
+        os = info.os,
+        arch = info.arch,
+        license = info.license,
+        repo = info.repository,
+        releases = info.releases_url,
+        scheme = info.version_scheme,
+        summary = info.version_summary,
+    )
+}
+
+fn cmd_about(as_json: bool) -> Result<()> {
+    let info = saydo_ui::about_info();
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&info)?);
+    } else {
+        print!("{}", format_about_text(&info));
+    }
+    Ok(())
 }
 
 async fn cmd_doctor(dir: &Path, privacy: bool, harness_audit: bool, as_json: bool) -> Result<()> {
@@ -1958,5 +1990,23 @@ mod tests {
             saydo_tools::SnippetShell::Posix
         };
         assert_eq!(resolve_snippet_shell(shell), expected_default);
+    }
+
+    #[test]
+    fn about_command_parses_and_explains_version() {
+        let cli = Cli::try_parse_from(["saydo", "about"]).unwrap();
+        assert!(matches!(cli.command, Some(Commands::About { json: false })));
+
+        let cli_json = Cli::try_parse_from(["saydo", "about", "--json"]).unwrap();
+        assert!(matches!(
+            cli_json.command,
+            Some(Commands::About { json: true })
+        ));
+
+        let info = saydo_ui::about_info();
+        let rendered = format_about_text(&info);
+        assert!(rendered.contains(&format!("Saydo v{}", env!("CARGO_PKG_VERSION"))));
+        assert!(rendered.contains(info.version_scheme));
+        assert!(rendered.contains(info.version_summary));
     }
 }
