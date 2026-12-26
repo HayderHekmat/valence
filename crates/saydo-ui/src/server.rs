@@ -127,6 +127,7 @@ pub fn build_router_with(state: AppState, access: Access) -> Router {
         .route("/assets/fonts/{name}", get(serve_font))
         .route("/assets/avatars/{name}", get(serve_avatar))
         .route("/api/state", get(get_state))
+        .route("/api/about", get(get_about))
         .route("/api/canary", post(post_run_canary))
         .merge(doctor::router())
         .route("/api/quit", post(post_quit))
@@ -677,8 +678,39 @@ async fn serve_avatar(AxumPath(name): AxumPath<String>) -> Response {
     }
 }
 
+/// Static application and version metadata exposed by `/api/about`, `/api/state`, and `saydo about`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AboutInfo {
+    pub name: &'static str,
+    pub version: &'static str,
+    pub version_scheme: &'static str,
+    pub version_summary: &'static str,
+    pub license: &'static str,
+    pub os: &'static str,
+    pub arch: &'static str,
+    pub repository: &'static str,
+    pub releases_url: &'static str,
+}
+
+/// Returns the build-time version and platform metadata for this Saydo binary.
+#[must_use]
+pub const fn about_info() -> AboutInfo {
+    AboutInfo {
+        name: "Saydo",
+        version: env!("CARGO_PKG_VERSION"),
+        version_scheme: "Semantic Versioning (MAJOR.MINOR.PATCH)",
+        version_summary: "Major increments on breaking changes, minor adds backwards-compatible features, and patch ships bug fixes. One single binary serves both the CLI and the local Web UI at this exact version.",
+        license: env!("CARGO_PKG_LICENSE"),
+        os: std::env::consts::OS,
+        arch: std::env::consts::ARCH,
+        repository: "https://github.com/HayderHekmat/saydo",
+        releases_url: "https://github.com/HayderHekmat/saydo/releases",
+    }
+}
+
 #[derive(Debug, Serialize)]
 struct StateResponse {
+    about: AboutInfo,
     active_cell: String,
     known_cells: Vec<String>,
     api_key_configured: bool,
@@ -840,6 +872,7 @@ async fn build_state_response(state: &AppState) -> Result<StateResponse, UiError
     let providers = visible_providers(&config).map(provider_meta).collect();
 
     Ok(StateResponse {
+        about: about_info(),
         linked_teams,
         active_cell: clean_display_path(&active_cell),
         known_cells: known_cells
@@ -885,6 +918,10 @@ async fn build_state_response(state: &AppState) -> Result<StateResponse, UiError
 
 async fn get_state(State(state): State<AppState>) -> Result<Json<StateResponse>, UiError> {
     Ok(Json(build_state_response(&state).await?))
+}
+
+async fn get_about() -> Json<AboutInfo> {
+    Json(about_info())
 }
 
 /// Runs the live OS-sandbox Denial Canary self-test against the active Cell and records
@@ -9549,5 +9586,41 @@ mod tests {
         .unwrap()
         .unwrap();
         assert!(!cell_extras.contains("[ROUTED_SKILLS]"));
+    }
+
+    #[tokio::test]
+    async fn about_endpoint_and_state_expose_version_details() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::initialize(dir.path()).unwrap();
+        let app = build_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let about_res = client
+            .get(format!("{base}/api/about"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(about_res.status(), StatusCode::OK);
+        let about: serde_json::Value = about_res.json().await.unwrap();
+        assert_eq!(about["name"], "Saydo");
+        assert_eq!(about["version"], env!("CARGO_PKG_VERSION"));
+        assert!(!about["version_scheme"].as_str().unwrap().is_empty());
+        assert!(!about["version_summary"].as_str().unwrap().is_empty());
+
+        let state_res = client
+            .get(format!("{base}/api/state"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(state_res.status(), StatusCode::OK);
+        let state_json: serde_json::Value = state_res.json().await.unwrap();
+        assert_eq!(state_json["about"]["version"], env!("CARGO_PKG_VERSION"));
+        assert!(INDEX_HTML.contains("id=\"stab-about\""));
+        assert!(INDEX_HTML.contains("id=\"open-about-btn\""));
     }
 }

@@ -2303,11 +2303,39 @@ function openSettings(tab = "models") {
     renderWebhookSettings(true);
   } else if (tab === "routines") {
     loadRoutines().catch((e) => showToast(e.message, true));
+  } else if (tab === "about") {
+    renderAbout(state.app);
   }
   const dlg = document.getElementById("settings-dialog");
   if (!dlg.open) {
     dlg.showModal();
   }
+}
+
+function renderAbout(data) {
+  const about = data && data.about;
+  if (!about) return;
+  const ver = `v${about.version}`;
+  const platform = `${about.os} / ${about.arch}`;
+  const set = (id, text) => {
+    const el = document.getElementById(id);
+    if (el) el.textContent = text;
+  };
+  set("stat-version", ver);
+  set("about-name", about.name || "Saydo");
+  set("about-version-badge", ver);
+  set("about-version", about.version);
+  set("about-platform", `${platform} · ${about.license}`);
+  set("about-os-arch", platform);
+  set("about-scheme", about.version_scheme || "Semantic Versioning (MAJOR.MINOR.PATCH)");
+  set("about-version-summary", about.version_summary || "");
+  set("about-license", about.license || "Apache-2.0");
+  set("about-host", location.host);
+  set("about-cell", data.active_cell || "");
+  const repoLink = document.getElementById("about-repo-link");
+  if (repoLink && about.repository) repoLink.href = about.repository;
+  const relLink = document.getElementById("about-releases-link");
+  if (relLink && about.releases_url) relLink.href = about.releases_url;
 }
 
 function openFolderDialog() {
@@ -2451,6 +2479,7 @@ ${location.host}`;
 	renderSummary();
   document.getElementById("settings-folder").textContent = shortenFolderName(data.active_cell);
   document.getElementById("settings-folder").title = data.active_cell;
+  renderAbout(data);
   document.getElementById("stat-ledger").textContent = `${fmtInt.format(data.ledger_entries)} events`;
   if (!document.getElementById("agent-dialog").open) {
     populateProviderSelect(document.getElementById("agent-provider-input"), "Folder's main model", false);
@@ -6239,6 +6268,7 @@ function buildCommandItems() {
     { label: "Vault: secrets", hint: "Settings", run: () => openSettings("vault") },
     { label: "Settings: skills", hint: "Settings", run: () => openSettings("skills") },
     { label: "Settings: routines", hint: "Settings", run: () => openSettings("routines") },
+    { label: "About Saydo (version & info)", hint: "About", run: () => openSettings("about") },
     {
       label: state.theme === "dark" ? "Switch to light mode" : "Switch to dark mode",
       hint: "Theme",
@@ -6571,12 +6601,23 @@ function wireEvents() {
     setMobileSidebar(false);
     openSettings("models");
   });
-	for (const [id, tab] of [["open-routines-btn", "routines"], ["open-mcp-btn", "integrations"], ["open-safety-btn", "safety"]]) {
+	for (const [id, tab] of [["open-routines-btn", "routines"], ["open-mcp-btn", "integrations"], ["open-safety-btn", "safety"], ["open-about-btn", "about"]]) {
 		on(id, "click", () => {
 			setMobileSidebar(false);
 			openSettings(tab);
 		});
 	}
+	on("about-copy-version-btn", "click", async () => {
+		const about = state.app && state.app.about;
+		if (!about) return;
+		const text = `${about.name} ${about.version} (${about.os}/${about.arch})`;
+		try {
+			await navigator.clipboard.writeText(text);
+			showToast(`Copied ${text}`);
+		} catch {
+			showToast("Could not copy version to clipboard", true);
+		}
+	});
 	document.getElementById("stat-host").textContent = location.host;
 	// Menu switcher: Chats | Tools | Cell. Arrow keys move between tabs.
 	const sbTabs = [...document.querySelectorAll("[data-sb-panel]")];
@@ -9761,8 +9802,17 @@ function initRoam(on) {
     }
     const saveLib = ev.target.closest("[data-plugin-save-lib]");
     if (saveLib) {
-      await post(`/api/library/from-plugin/${encodeURIComponent(saveLib.dataset.pluginSaveLib)}`, {});
-      showToast("Saved plugin to Library");
+      if (saveLib.disabled) return;
+      try {
+        await withBusyButton(saveLib, "Saving…", async () => {
+          state.library = await post(`/api/library/from-plugin/${encodeURIComponent(saveLib.dataset.pluginSaveLib)}`, {});
+          await refreshState();
+          renderLibrary();
+        });
+        showToast("Saved plugin to Library");
+      } catch (err) {
+        showToast(err.message, true);
+      }
       return;
     }
     const del = ev.target.closest("[data-plugin-delete]");

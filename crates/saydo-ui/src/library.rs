@@ -836,6 +836,57 @@ pub fn upsert_custom_template(
     Ok(raw)
 }
 
+/// Saves a plugin snapshot into `library_path`, updating any existing custom template for the
+/// same plugin slug in place so repeated or double-clicked saves never create duplicates.
+pub fn upsert_plugin_template(
+    library_path: &Path,
+    mut raw: LibraryTemplate,
+    raw_secrets: &[String],
+) -> Result<LibraryTemplate, UiError> {
+    scrub_template(&mut raw, raw_secrets);
+    validate_template(&mut raw)?;
+    raw.origin = TemplateOrigin::Custom;
+
+    let plugin_slug = match &raw.payload {
+        TemplatePayload::Plugin(bp) => Some(bp.slug.clone()),
+        _ => None,
+    };
+
+    let builtins = builtin_ids();
+    let _guard = library_writes();
+    let mut custom = read_custom_unlocked(library_path)?;
+
+    let existing_slot = custom.iter_mut().find(|t| {
+        if let Some(slug) = plugin_slug.as_deref()
+            && matches!(&t.payload, TemplatePayload::Plugin(bp) if bp.slug == slug)
+        {
+            return true;
+        }
+        !raw.id.trim().is_empty() && t.id == raw.id
+    });
+
+    if let Some(slot) = existing_slot {
+        raw.id.clone_from(&slot.id);
+        *slot = raw.clone();
+    } else {
+        let mut taken = builtins;
+        for item in &custom {
+            taken.insert(item.id.clone());
+        }
+        let seed = if raw.id.trim().is_empty() {
+            raw.title.as_str()
+        } else {
+            raw.id.as_str()
+        };
+        raw.id = unique_slug(seed, &taken);
+        custom.push(raw.clone());
+    }
+
+    let payload = serde_json::to_string_pretty(&LibraryFile { templates: custom })?;
+    write_atomic(library_path, &payload)?;
+    Ok(raw)
+}
+
 /// Maximum number of templates accepted in a single import request.
 const MAX_IMPORT_TEMPLATES: usize = 128;
 
@@ -2864,5 +2915,49 @@ mod tests {
         assert!(pw.approved);
         assert!(!pw.enabled);
         assert_eq!(pw.mount, "sidebar");
+    }
+
+    #[test]
+    fn saving_same_plugin_twice_updates_in_place_without_duplicating() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("library.json");
+        let manifest = crate::roam::PluginManifest {
+            id: "my-widget".to_owned(),
+            title: "My Widget".to_owned(),
+            description: "First description".to_owned(),
+            entry: "index.html".to_owned(),
+            mount: "widget".to_owned(),
+            created_by: "coder".to_owned(),
+            collaborators: Vec::new(),
+            approved: true,
+            enabled: false,
+            updated_at_ms: 0,
+        };
+
+        let mut files_v1 = std::collections::HashMap::new();
+        files_v1.insert("index.html".to_owned(), "<h1>v1</h1>".to_owned());
+        let first = upsert_plugin_template(
+            &lib,
+            template_from_plugin(&manifest, files_v1, &SaveFromEntityReq::default()),
+            &[],
+        )
+        .unwrap();
+
+        let mut files_v2 = std::collections::HashMap::new();
+        files_v2.insert("index.html".to_owned(), "<h1>v2</h1>".to_owned());
+        let second = upsert_plugin_template(
+            &lib,
+            template_from_plugin(&manifest, files_v2, &SaveFromEntityReq::default()),
+            &[],
+        )
+        .unwrap();
+
+        assert_eq!(first.id, second.id);
+        let custom = load_custom_templates(&lib).unwrap();
+        assert_eq!(custom.len(), 1);
+        match &custom[0].payload {
+            TemplatePayload::Plugin(bp) => assert_eq!(bp.files["index.html"], "<h1>v2</h1>"),
+            other => panic!("expected plugin payload, got {other:?}"),
+        }
     }
 }
