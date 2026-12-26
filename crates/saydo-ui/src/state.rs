@@ -2046,7 +2046,8 @@ pub fn detect_project_stack(cell_dir: &Path) -> Option<ProjectStackReport> {
             markers: vec!["Cargo.toml".to_owned()],
             suggested_skills: vec!["rust-checks".to_owned(), "cargo-test".to_owned()],
         });
-        rule_lines.push("- Rust: verify changes with `cargo test` and `cargo clippy --all-targets`.");
+        rule_lines
+            .push("- Rust: verify changes with `cargo test` and `cargo clippy --all-targets`.");
     }
 
     let pkg = cell_dir.join("package.json");
@@ -2716,14 +2717,22 @@ mod tests {
             "{\"require\":{\"symfony/framework-bundle\":\"^7.0\"}}",
         )
         .unwrap();
-        fs::write(repo.path().join("pyproject.toml"), "[project]\nname=\"x\"\n").unwrap();
+        fs::write(
+            repo.path().join("pyproject.toml"),
+            "[project]\nname=\"x\"\n",
+        )
+        .unwrap();
         fs::write(repo.path().join("go.mod"), "module example.com/x\n").unwrap();
 
         let report = detect_project_stack(repo.path()).unwrap();
         let ids: Vec<&str> = report.stacks.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(ids, vec!["rust", "nextjs", "python", "go", "symfony"]);
         assert!(report.suggested_skills.contains(&"rust-checks".to_owned()));
-        assert!(report.suggested_skills.contains(&"nextjs-patterns".to_owned()));
+        assert!(
+            report
+                .suggested_skills
+                .contains(&"nextjs-patterns".to_owned())
+        );
         assert!(report.suggested_rules.contains("cargo test"));
         assert!(report.suggested_rules.contains("php bin/phpunit"));
     }

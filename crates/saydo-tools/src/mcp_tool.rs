@@ -630,9 +630,15 @@ struct HttpSession {
 
 impl HttpSession {
     async fn start(url: &str, headers: &[(String, String)]) -> Result<Self, Failure> {
+        let parsed = reqwest::Url::parse(url)
+            .map_err(|_| Failure::Broken("invalid MCP server URL".to_owned()))?;
+        if let Some(host) = parsed.host_str() {
+            saydo_gemini::validate_endpoint_host(host).map_err(Failure::Broken)?;
+        }
         // Redirects are not followed: the configured headers must not travel to another host.
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
+            .dns_resolver(std::sync::Arc::new(saydo_gemini::SafeDnsResolver::system()))
             .build()
             .map_err(|e| Failure::Broken(format!("http client: {e}")))?;
         let mut session = Self {
@@ -1445,5 +1451,22 @@ mod tests {
         eprintln!("ran: indexed, searched and deleted project {project}");
         // The server must be gone before the folder is: it would index the folder again.
         close_and_remove(dir).await;
+    }
+
+    #[tokio::test]
+    async fn http_session_rejects_link_local_and_mapped_metadata_ips() {
+        for url in [
+            "http://169.254.169.254/mcp",
+            "http://[::ffff:169.254.169.254]/mcp",
+        ] {
+            match HttpSession::start(url, &[]).await {
+                Err(Failure::Broken(msg)) => assert!(
+                    msg.contains("link-local/unspecified"),
+                    "expected metadata refusal for {url}, got: {msg}"
+                ),
+                Ok(_) => panic!("expected metadata URL {url} to be rejected"),
+                Err(_) => panic!("expected Failure::Broken for {url}"),
+            }
+        }
     }
 }

@@ -25,7 +25,8 @@ pub use byoa::{
 };
 pub use catalog::{
     CatalogError, ConnectRequest, ConnectedProvider, EndpointLocality, EndpointTestResult,
-    FieldUpdate, ListedModel, ProbeOutcome, ProviderCatalog, endpoint_locality, is_local_endpoint,
+    FieldUpdate, ListedModel, ProbeOutcome, ProviderCatalog, SafeDnsResolver, endpoint_locality,
+    is_local_endpoint, validate_endpoint_host, validate_resolved_ip,
 };
 pub use chatgpt::ChatGptAdapter;
 pub use decision::{DesktopRouteDecision, GeminiDecisionClient};

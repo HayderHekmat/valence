@@ -13,10 +13,11 @@ use crate::state::{
     RunHistoryEntry, SecretPublicInfo, TeamProfile, append_chat_message,
     build_simulated_agent_adapter, build_simulated_fork_adapter, build_simulated_plan_adapter,
     cell_tools, chat_memory, clean_display_path, clear_chat, compute_prefix_frame,
-    compute_prefix_frame_with_profile, detect_project_stack, git_checkout, has_rules_md, heartbeat_routine, is_coder_agent,
-    is_saydoclaw_agent, load_agents, load_cell_config, load_chat_messages, load_saydoclaw_context,
-    load_teams, room_memory, roster_writes, routed_skills_hint, sanitize_identifier, save_agents,
-    save_cell_config, save_teams, team_members, team_worktree, teams_sharing,
+    compute_prefix_frame_with_profile, detect_project_stack, git_checkout, has_rules_md,
+    heartbeat_routine, is_coder_agent, is_saydoclaw_agent, load_agents, load_cell_config,
+    load_chat_messages, load_saydoclaw_context, load_teams, room_memory, roster_writes,
+    routed_skills_hint, sanitize_identifier, save_agents, save_cell_config, save_teams,
+    team_members, team_worktree, teams_sharing,
 };
 use crate::viz::{VisualizationSnapshot, build_visualization_snapshot};
 use axum::extract::{Path as AxumPath, Query, Request, State};
@@ -4228,8 +4229,16 @@ async fn send_to_agent(
     let plan = req.mode == "plan";
     let (mut task, mode_read_only) = chat_task(agent, history, text, &req.mode);
     let backend = effective_backend(req.backend, req.simulate);
-    let Some(extras) =
-        prompt_extras(state, turn_ctx, &[agent], cell, agent.skills.as_deref(), text, req).await?
+    let Some(extras) = prompt_extras(
+        state,
+        turn_ctx,
+        &[agent],
+        cell,
+        agent.skills.as_deref(),
+        text,
+        req,
+    )
+    .await?
     else {
         return Ok(None);
     };
@@ -9408,7 +9417,11 @@ mod tests {
     #[tokio::test]
     async fn state_reports_detected_stack_and_lean_context_profile_deferred_skills() {
         let dir = tempdir().unwrap();
-        fs::write(dir.path().join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname = \"demo\"\n",
+        )
+        .unwrap();
         let state = AppState::initialize(dir.path()).unwrap();
         for slug in ["alpha", "beta", "gamma", "rust-checks"] {
             let sd = dir.path().join("skills").join(slug);
@@ -9485,7 +9498,11 @@ mod tests {
         save_cell_config(work_dir.path(), &work_cfg).unwrap();
 
         // Specialist is narrowed to `rust-checks`, while coordinator has `None` (all skills).
-        let mut specialist = load_agents(cell_dir.path()).unwrap().into_iter().next().unwrap();
+        let mut specialist = load_agents(cell_dir.path())
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
         specialist.id = "rust-specialist".to_owned();
         specialist.skills = Some(vec!["rust-checks".to_owned()]);
         let turn = state.live().begin(cell_dir.path(), "crew");

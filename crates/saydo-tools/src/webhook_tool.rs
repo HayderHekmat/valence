@@ -6,6 +6,7 @@ pub use saydo_sentinel::hmac_sha256_hex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Timeout for outbound webhook HTTP POST requests.
@@ -228,6 +229,7 @@ pub async fn post_webhook(
     if !matches!(url.scheme(), "http" | "https") {
         return Err("webhook URL must start with http:// or https://".to_owned());
     }
+    saydo_gemini::validate_endpoint_host(&host)?;
 
     // Require an explicit HttpDomain grant and resolve any vaulted headers/signing key.
     sentinel
@@ -244,6 +246,7 @@ pub async fn post_webhook(
 
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
+        .dns_resolver(Arc::new(saydo_gemini::SafeDnsResolver::system()))
         .timeout(Duration::from_secs(WEBHOOK_TIMEOUT_SECS))
         .build()
         .map_err(|e| format!("could not build HTTP client: {e}"))?;
@@ -422,5 +425,37 @@ mod tests {
             .unwrap();
         assert!(!res.ok);
         assert!(res.content.contains("not in HttpDomain grants"));
+    }
+
+    #[tokio::test]
+    async fn webhook_tool_rejects_link_local_and_mapped_metadata_ips() {
+        let dir = tempdir().unwrap();
+        let mut sentinel = Sentinel::for_workspace(dir.path()).unwrap();
+        sentinel.grant(CapabilityGrant::HttpDomain {
+            domain: "169.254.169.254".to_owned(),
+        });
+        sentinel.grant(CapabilityGrant::HttpDomain {
+            domain: "[::ffff:169.254.169.254]".to_owned(),
+        });
+
+        for url in [
+            "http://169.254.169.254/latest/meta-data",
+            "http://[::ffff:169.254.169.254]/latest/meta-data",
+        ] {
+            let cfg = WebhookConfig {
+                name: "meta".to_owned(),
+                url: url.to_owned(),
+                description: String::new(),
+                headers: BTreeMap::new(),
+                signing_secret: None,
+            };
+            let err = post_webhook(&cfg, &json!({"ok": true}), &sentinel)
+                .await
+                .unwrap_err();
+            assert!(
+                err.contains("link-local/unspecified"),
+                "expected metadata IP refusal for {url}, got: {err}"
+            );
+        }
     }
 }

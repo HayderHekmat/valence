@@ -5,8 +5,9 @@ use crate::error::ProviderError;
 use saydo_core::{ElementTier, Provider};
 use serde::Serialize;
 use serde_json::Value;
-use std::net::IpAddr;
-use std::sync::OnceLock;
+use std::io;
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 const LIST_TIMEOUT: Duration = Duration::from_secs(8);
@@ -54,39 +55,172 @@ impl EndpointLocality {
     }
 }
 
+fn classify_ip(ip: IpAddr) -> EndpointLocality {
+    let canonical = match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        v4 => v4,
+    };
+    match canonical {
+        IpAddr::V4(v4) if v4.is_link_local() || v4.is_unspecified() => EndpointLocality::LinkLocal,
+        IpAddr::V6(v6) if (v6.segments()[0] & 0xffc0) == 0xfe80 || v6.is_unspecified() => {
+            EndpointLocality::LinkLocal
+        }
+        IpAddr::V4(v4) if v4.is_loopback() => EndpointLocality::Loopback,
+        IpAddr::V6(v6) if v6.is_loopback() => EndpointLocality::Loopback,
+        IpAddr::V4(v4) if v4.is_private() => EndpointLocality::PrivateLan,
+        IpAddr::V6(v6) if (v6.segments()[0] & 0xfe00) == 0xfc00 => EndpointLocality::PrivateLan,
+        _ => EndpointLocality::Public,
+    }
+}
+
+fn classify_host(host: &str) -> EndpointLocality {
+    let trimmed = host.trim().trim_matches(['[', ']']);
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return classify_ip(ip);
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "metadata.google.internal" {
+        EndpointLocality::LinkLocal
+    } else if lower == "localhost" || lower.ends_with(".localhost") {
+        EndpointLocality::Loopback
+    } else if lower == "host.docker.internal" || lower.ends_with(".local") {
+        EndpointLocality::PrivateLan
+    } else {
+        EndpointLocality::Public
+    }
+}
+
 /// Classifies the host of `base_url`. Returns `None` if `base_url` is not a valid URL with a host.
 #[must_use]
 pub fn endpoint_locality(base_url: &str) -> Option<EndpointLocality> {
     let url = reqwest::Url::parse(base_url).ok()?;
-    let host = url.host_str()?.trim_matches(['[', ']']);
-    match host.parse::<IpAddr>().ok() {
-        Some(IpAddr::V4(v4)) if v4.is_link_local() => Some(EndpointLocality::LinkLocal),
-        Some(IpAddr::V6(v6)) if (v6.segments()[0] & 0xffc0) == 0xfe80 => {
-            Some(EndpointLocality::LinkLocal)
-        }
-        None if host.eq_ignore_ascii_case("metadata.google.internal") => {
-            Some(EndpointLocality::LinkLocal)
-        }
-        Some(IpAddr::V4(v4)) if v4.is_loopback() => Some(EndpointLocality::Loopback),
-        Some(IpAddr::V6(v6)) if v6.is_loopback() => Some(EndpointLocality::Loopback),
-        None if host.eq_ignore_ascii_case("localhost") => Some(EndpointLocality::Loopback),
-        Some(IpAddr::V4(v4)) if v4.is_private() => Some(EndpointLocality::PrivateLan),
-        Some(IpAddr::V6(v6)) if (v6.segments()[0] & 0xfe00) == 0xfc00 => {
-            Some(EndpointLocality::PrivateLan)
-        }
-        None if host.eq_ignore_ascii_case("host.docker.internal")
-            || host.to_ascii_lowercase().ends_with(".local") =>
-        {
-            Some(EndpointLocality::PrivateLan)
-        }
-        _ => Some(EndpointLocality::Public),
-    }
+    Some(classify_host(url.host_str()?))
 }
 
 /// Whether `base_url` resolves to a loopback or private-LAN host.
 #[must_use]
 pub fn is_local_endpoint(base_url: &str) -> bool {
     endpoint_locality(base_url).is_some_and(EndpointLocality::is_local)
+}
+
+/// Validates a single resolved `ip` for `hostname` against DNS-rebinding / SSRF rules.
+///
+/// Always rejects link-local, cloud-metadata, and unspecified addresses (including IPv4-mapped
+/// IPv6 equivalents such as `::ffff:169.254.169.254`). For public hostnames (anything other than
+/// `localhost`, `*.localhost`, `*.local`, `host.docker.internal`, or an IP literal), also rejects
+/// loopback and private-LAN addresses so a rebinding domain cannot pivot to local services.
+pub fn validate_resolved_ip(hostname: &str, ip: IpAddr) -> Result<(), String> {
+    let host = hostname.trim().trim_matches(['[', ']']);
+    let locality = classify_ip(ip);
+    if locality == EndpointLocality::LinkLocal {
+        return Err(format!(
+            "refusing connection to forbidden link-local/unspecified address `{ip}` for `{host}`"
+        ));
+    }
+    let explicit_local_or_ip = host.parse::<IpAddr>().is_ok() || classify_host(host).is_local();
+    if !explicit_local_or_ip && locality.is_local() {
+        return Err(format!(
+            "DNS rebinding blocked: public hostname `{host}` resolved to local/private address `{ip}`"
+        ));
+    }
+    Ok(())
+}
+
+/// Validates an IP-literal host before `reqwest` bypasses DNS resolution.
+pub fn validate_endpoint_host(host: &str) -> Result<(), String> {
+    let trimmed = host.trim().trim_matches(['[', ']']);
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        validate_resolved_ip(trimmed, ip)?;
+    }
+    Ok(())
+}
+
+#[derive(Clone)]
+enum DnsBackend {
+    System,
+    Custom(Arc<dyn reqwest::dns::Resolve>),
+}
+
+/// `reqwest::dns::Resolve` implementation that validates every resolved IP at connect time,
+/// eliminating TOCTOU windows between hostname checks and TCP connect.
+#[derive(Clone)]
+pub struct SafeDnsResolver {
+    backend: DnsBackend,
+}
+
+impl std::fmt::Debug for SafeDnsResolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let kind = match self.backend {
+            DnsBackend::System => "system",
+            DnsBackend::Custom(_) => "custom",
+        };
+        f.debug_struct("SafeDnsResolver")
+            .field("backend", &kind)
+            .finish()
+    }
+}
+
+impl Default for SafeDnsResolver {
+    fn default() -> Self {
+        Self::system()
+    }
+}
+
+impl SafeDnsResolver {
+    /// Resolver backed by the system DNS lookup (`ToSocketAddrs` on a blocking worker).
+    #[must_use]
+    pub const fn system() -> Self {
+        Self {
+            backend: DnsBackend::System,
+        }
+    }
+
+    /// Wraps a custom `reqwest::dns::Resolve` backend (for tests/simulators).
+    #[must_use]
+    pub fn wrap(inner: Arc<dyn reqwest::dns::Resolve>) -> Self {
+        Self {
+            backend: DnsBackend::Custom(inner),
+        }
+    }
+}
+
+impl reqwest::dns::Resolve for SafeDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_owned();
+        let backend = self.backend.clone();
+        Box::pin(async move {
+            let addrs: Vec<SocketAddr> = match backend {
+                DnsBackend::System => {
+                    let lookup_host = host.clone();
+                    tokio::task::spawn_blocking(move || {
+                        (lookup_host.as_str(), 0)
+                            .to_socket_addrs()
+                            .map(Iterator::collect)
+                    })
+                    .await
+                    .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
+                    .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
+                }
+                DnsBackend::Custom(inner) => inner.resolve(name).await?.collect(),
+            };
+            if addrs.is_empty() {
+                return Err(Box::new(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("DNS resolution returned no addresses for `{host}`"),
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            for addr in &addrs {
+                if let Err(reason) = validate_resolved_ip(&host, addr.ip()) {
+                    return Err(
+                        Box::new(io::Error::new(io::ErrorKind::PermissionDenied, reason))
+                            as Box<dyn std::error::Error + Send + Sync>,
+                    );
+                }
+            }
+            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
 }
 
 /// Inputs for connecting or updating a provider via [`ProviderCatalog::validate_and_connect`].
@@ -670,6 +804,7 @@ fn http_client(loopback: bool) -> Result<&'static reqwest::Client, CatalogError>
     }
     let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
+        .dns_resolver(Arc::new(SafeDnsResolver::system()))
         .timeout(LIST_TIMEOUT);
     if loopback {
         builder = builder.connect_timeout(LOOPBACK_CONNECT_TIMEOUT);
@@ -686,6 +821,7 @@ fn chat_test_client() -> Result<&'static reqwest::Client, reqwest::Error> {
     let built = reqwest::Client::builder()
         .user_agent(concat!("saydo/", env!("CARGO_PKG_VERSION")))
         .redirect(reqwest::redirect::Policy::none())
+        .dns_resolver(Arc::new(SafeDnsResolver::system()))
         .connect_timeout(CHAT_TEST_TIMEOUT)
         .read_timeout(CHAT_TEST_TIMEOUT)
         .timeout(CHAT_TEST_TIMEOUT)
